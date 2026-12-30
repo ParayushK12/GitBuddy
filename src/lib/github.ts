@@ -31,6 +31,10 @@ const PER_PAGE = 100;
 /** Hard cap on repository pages per profile (5 × 100 = 500 repos). */
 export const MAX_REPO_PAGES = 5;
 export const MAX_REPOS = MAX_REPO_PAGES * PER_PAGE;
+/** Number of issues requested per Search API page on Programs & organizations. */
+export const ISSUE_SEARCH_PER_PAGE = 30;
+/** GitHub's Search API returns at most the first 1,000 accessible results per query. */
+export const SEARCH_MAX_RESULTS = 1000;
 
 export type GitHubErrorKind = "not_found" | "rate_limited" | "unauthorized" | "network" | "invalid" | "unknown";
 
@@ -38,13 +42,22 @@ export class GitHubApiError extends Error {
   readonly kind: GitHubErrorKind;
   readonly status: number;
   readonly rateLimit: RateLimitInfo | null;
+  /** GitHub rate-limit bucket (e.g. "core" or "search"), when known. */
+  readonly resource: string | null;
 
-  constructor(kind: GitHubErrorKind, message: string, status = 0, rateLimit: RateLimitInfo | null = null) {
+  constructor(
+    kind: GitHubErrorKind,
+    message: string,
+    status = 0,
+    rateLimit: RateLimitInfo | null = null,
+    resource: string | null = null,
+  ) {
     super(message);
     this.name = "GitHubApiError";
     this.kind = kind;
     this.status = status;
     this.rateLimit = rateLimit;
+    this.resource = resource;
   }
 }
 
@@ -90,6 +103,15 @@ export function parseRateLimit(headers: Headers): RateLimitInfo | null {
     remaining: Number(remaining),
     resetAt: Number(reset) * 1000,
   };
+}
+
+/** Parses GitHub's `Retry-After` header (delta seconds or HTTP date) into epoch ms. */
+export function parseRetryAfter(headers: Headers, now = Date.now()): number | null {
+  const raw = headers.get("retry-after")?.trim();
+  if (!raw) return null;
+  if (/^\d+$/.test(raw)) return now + Number(raw) * 1000;
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? parsed : null;
 }
 
 interface InternalOptions extends RequestOptions {
@@ -149,12 +171,34 @@ async function request<T>(path: string, opts: InternalOptions = {}): Promise<T> 
     (res.status === 403 || res.status === 429) &&
     (rateLimit?.remaining === 0 || res.status === 429 || /rate limit/i.test(body?.message ?? ""))
   ) {
+    const isSearch = resource === "search" || path.startsWith("/search/");
+    const bucket = resource ?? (isSearch ? "search" : null);
+    const retryAfterAt = parseRetryAfter(res.headers);
     const secondary = rateLimit !== null && rateLimit.remaining > 0 && res.status !== 429;
-    throw secondary
-      ? new GitHubApiError("rate_limited", "GitHub is slowing down rapid searches. Wait a minute and try again.", res.status, null)
-      : new GitHubApiError("rate_limited", "GitHub's API rate limit was reached.", res.status, rateLimit);
+    if (secondary) {
+      const retryInfo =
+        retryAfterAt !== null ? { limit: rateLimit.limit, remaining: rateLimit.remaining, resetAt: retryAfterAt } : null;
+      throw new GitHubApiError(
+        "rate_limited",
+        "GitHub is slowing down rapid searches. Wait a minute and try again.",
+        res.status,
+        retryInfo,
+        bucket,
+      );
+    }
+    const effectiveRateLimit =
+      retryAfterAt !== null
+        ? { limit: rateLimit?.limit ?? 0, remaining: rateLimit?.remaining ?? 0, resetAt: retryAfterAt }
+        : rateLimit;
+    throw new GitHubApiError(
+      "rate_limited",
+      isSearch ? "GitHub's search rate limit was reached." : "GitHub's API rate limit was reached.",
+      res.status,
+      effectiveRateLimit,
+      bucket,
+    );
   }
-  throw new GitHubApiError("unknown", body?.message || `GitHub returned an error (${res.status}).`, res.status, rateLimit);
+  throw new GitHubApiError("unknown", body?.message || `GitHub returned an error (${res.status}).`, res.status, rateLimit, resource);
 }
 
 /* ----------------------------------------------------------------------------
@@ -540,13 +584,48 @@ interface RawSearchIssue {
   created_at: string;
 }
 
+/**
+ * Next page number for paginated issue search, or `undefined` when the current
+ * page is empty, partial, or reaches `total` / GitHub's 1,000-result Search API cap.
+ */
+export function getNextIssueSearchPage(
+  lastPage: DiscoverIssueResult,
+  lastPageParam: number,
+  perPage = ISSUE_SEARCH_PER_PAGE,
+): number | undefined {
+  if (lastPage.items.length === 0 || lastPage.items.length < perPage) return undefined;
+  const accessibleTotal = Math.min(lastPage.total, SEARCH_MAX_RESULTS);
+  if (lastPageParam * perPage >= accessibleTotal) return undefined;
+  return lastPageParam + 1;
+}
+
 /** Issue search (used by Programs & organizations). Shares the search API's small limit. */
 export async function searchIssues(
   query: string,
   opts?: RequestOptions,
-  { sort = "created", order = "desc" }: { sort?: "created" | "updated" | "comments"; order?: "asc" | "desc" } = {},
+  {
+    sort = "created",
+    order = "desc",
+    page = 1,
+  }: { sort?: "created" | "updated" | "comments"; order?: "asc" | "desc"; page?: number } = {},
 ): Promise<DiscoverIssueResult> {
-  const params = new URLSearchParams({ q: query, sort, order, per_page: "30" });
+  const safePage = Number.isFinite(page) ? Math.max(1, Math.floor(page)) : 1;
+  if ((safePage - 1) * ISSUE_SEARCH_PER_PAGE >= SEARCH_MAX_RESULTS) {
+    throw new GitHubApiError(
+      "invalid",
+      "GitHub Search only returns the first 1,000 results. Narrow the filters to see more.",
+      422,
+      null,
+      "search",
+    );
+  }
+  const params = new URLSearchParams({
+    q: query,
+    sort,
+    order,
+    per_page: String(ISSUE_SEARCH_PER_PAGE),
+    page: String(safePage),
+  });
   const body = await request<{ total_count: number; items: RawSearchIssue[] }>(`/search/issues?${params}`, opts);
   return {
     total: body.total_count,
@@ -747,7 +826,8 @@ export function describeError(err: unknown): string {
   if (err instanceof GitHubApiError) {
     if (err.kind === "rate_limited" && err.rateLimit) {
       const mins = Math.max(1, Math.ceil((err.rateLimit.resetAt - Date.now()) / 60000));
-      return `GitHub's API rate limit was reached. It resets in about ${mins} minute${mins === 1 ? "" : "s"}.`;
+      const bucket = err.resource === "search" ? "search" : "API";
+      return `GitHub's ${bucket} rate limit was reached. It resets in about ${mins} minute${mins === 1 ? "" : "s"}.`;
     }
     return err.message;
   }

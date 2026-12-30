@@ -8,10 +8,14 @@ import {
   fetchProfile,
   fetchRateLimit,
   fetchRepoInsights,
+  getNextIssueSearchPage,
   GitHubApiError,
+  ISSUE_SEARCH_PER_PAGE,
   MAX_REPOS,
   normalizeUsername,
   parseRateLimit,
+  parseRetryAfter,
+  SEARCH_MAX_RESULTS,
   searchIssues,
   searchRepositories,
 } from "./github";
@@ -138,6 +142,149 @@ describe("searchIssues", () => {
         },
       ],
     });
+  });
+
+  it("defaults to page=1 and encodes explicit page numbers while preserving query, sort and order", async () => {
+    const requested: URL[] = [];
+    const fetchImpl = vi.fn(async (url: string | URL | Request) => {
+      requested.push(new URL(String(url)));
+      return jsonResponse({ total_count: 100, items: [] });
+    });
+
+    await searchIssues("label:gssoc", { fetchImpl: fetchImpl as typeof fetch }, { sort: "comments", order: "asc" });
+    await searchIssues("label:gssoc", { fetchImpl: fetchImpl as typeof fetch }, { sort: "comments", order: "asc", page: 3 });
+    await searchIssues("label:gssoc", { fetchImpl: fetchImpl as typeof fetch }, { sort: "comments", order: "asc", page: 0 });
+
+    expect(requested.map((u) => u.searchParams.get("page"))).toEqual(["1", "3", "1"]);
+    for (const u of requested) {
+      expect(u.searchParams.get("q")).toBe("label:gssoc");
+      expect(u.searchParams.get("sort")).toBe("comments");
+      expect(u.searchParams.get("order")).toBe("asc");
+      expect(u.searchParams.get("per_page")).toBe(String(ISSUE_SEARCH_PER_PAGE));
+    }
+  });
+
+  it("allows page 34 within the 1,000-result cap and blocks inaccessible page 35 without fetching", async () => {
+    const fetchImpl = vi.fn(async () => jsonResponse({ total_count: 2500, items: [] }));
+
+    await searchIssues("label:gssoc", { fetchImpl: fetchImpl as typeof fetch }, { page: 34 });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+    await expect(searchIssues("label:gssoc", { fetchImpl: fetchImpl as typeof fetch }, { page: 35 })).rejects.toMatchObject({
+      kind: "invalid",
+      status: 422,
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("handles primary search rate limit, secondary rate limit with Retry-After, HTTP 429, and non-rate-limit 403", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-06-01T00:00:00Z"));
+    try {
+      const primaryFetch = vi.fn(async () =>
+        jsonResponse(
+          { message: "API rate limit exceeded" },
+          {
+            status: 403,
+            headers: {
+              "x-ratelimit-resource": "search",
+              "x-ratelimit-limit": "30",
+              "x-ratelimit-remaining": "0",
+              "x-ratelimit-reset": String(Math.floor((Date.now() + 120_000) / 1000)),
+            },
+          },
+        ),
+      );
+      const primaryErr = await searchIssues("q", { fetchImpl: primaryFetch as typeof fetch }).catch((e) => e);
+      expect(primaryErr).toMatchObject({ kind: "rate_limited", status: 403, resource: "search" });
+      expect(describeError(primaryErr)).toBe("GitHub's search rate limit was reached. It resets in about 2 minutes.");
+
+      const secondaryFetch = vi.fn(async () =>
+        jsonResponse(
+          { message: "You have exceeded a secondary rate limit." },
+          {
+            status: 403,
+            headers: {
+              "x-ratelimit-resource": "search",
+              "x-ratelimit-limit": "30",
+              "x-ratelimit-remaining": "22",
+              "x-ratelimit-reset": String(Math.floor((Date.now() + 60_000) / 1000)),
+              "retry-after": "45",
+            },
+          },
+        ),
+      );
+      const secondaryErr = await searchIssues("q", { fetchImpl: secondaryFetch as typeof fetch }).catch((e) => e);
+      expect(secondaryErr).toMatchObject({ kind: "rate_limited", status: 403, resource: "search" });
+      expect(secondaryErr.rateLimit?.resetAt).toBe(Date.now() + 45_000);
+      expect(describeError(secondaryErr)).toContain("search rate limit");
+
+      const tooManyFetch = vi.fn(async () =>
+        jsonResponse({ message: "Too Many Requests" }, { status: 429, headers: { "retry-after": "60" } }),
+      );
+      const tooManyErr = await searchIssues("q", { fetchImpl: tooManyFetch as typeof fetch }).catch((e) => e);
+      expect(tooManyErr).toMatchObject({ kind: "rate_limited", status: 429, resource: "search" });
+      expect(tooManyErr.rateLimit?.resetAt).toBe(Date.now() + 60_000);
+      expect(describeError(tooManyErr)).toBe("GitHub's search rate limit was reached. It resets in about 1 minute.");
+
+      const tooManyNoHeadersFetch = vi.fn(async () =>
+        jsonResponse({ message: "Too Many Requests" }, { status: 429 }),
+      );
+      const tooManyNoHeadersErr = await searchIssues("q", { fetchImpl: tooManyNoHeadersFetch as typeof fetch }).catch((e) => e);
+      expect(tooManyNoHeadersErr).toMatchObject({ kind: "rate_limited", status: 429, resource: "search", rateLimit: null });
+      expect(describeError(tooManyNoHeadersErr)).toBe("GitHub's search rate limit was reached.");
+
+      const authErrFetch = vi.fn(async () =>
+        jsonResponse(
+          { message: "Resource not accessible by integration" },
+          {
+            status: 403,
+            headers: { "x-ratelimit-limit": "30", "x-ratelimit-remaining": "29", "x-ratelimit-reset": "2000000000" },
+          },
+        ),
+      );
+      const authErr = await searchIssues("q", { fetchImpl: authErrFetch as typeof fetch }).catch((e) => e);
+      expect(authErr).toMatchObject({ kind: "unknown", status: 403 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("getNextIssueSearchPage", () => {
+  const makePage = (count: number, total: number) => ({
+    total,
+    items: Array.from({ length: count }, (_, i) => ({
+      id: i + 1,
+      number: i + 1,
+      title: `Issue ${i + 1}`,
+      html_url: `https://github.com/o/r/issues/${i + 1}`,
+      repo: "o/r",
+      labels: [],
+      comments: 0,
+      created_at: "2026-01-01T00:00:00Z",
+    })),
+  });
+
+  it("returns the next page only when more accessible results remain", () => {
+    expect(getNextIssueSearchPage(makePage(30, 61), 1)).toBe(2);
+    expect(getNextIssueSearchPage(makePage(30, 61), 2)).toBe(3);
+    expect(getNextIssueSearchPage(makePage(1, 61), 3)).toBeUndefined();
+    expect(getNextIssueSearchPage(makePage(0, 100), 2)).toBeUndefined();
+    expect(getNextIssueSearchPage(makePage(30, 30), 1)).toBeUndefined();
+    expect(getNextIssueSearchPage(makePage(30, SEARCH_MAX_RESULTS + 500), 33)).toBe(34);
+    expect(getNextIssueSearchPage(makePage(10, SEARCH_MAX_RESULTS + 500), 34)).toBeUndefined();
+    expect(getNextIssueSearchPage(makePage(30, SEARCH_MAX_RESULTS + 500), 34)).toBeUndefined();
+  });
+});
+
+describe("parseRetryAfter", () => {
+  it("parses seconds and HTTP dates, ignoring missing or invalid values", () => {
+    const now = Date.parse("2026-06-01T00:00:00Z");
+    expect(parseRetryAfter(new Headers({ "retry-after": "30" }), now)).toBe(now + 30_000);
+    expect(parseRetryAfter(new Headers({ "retry-after": "Mon, 01 Jun 2026 00:02:00 GMT" }), now)).toBe(now + 120_000);
+    expect(parseRetryAfter(new Headers({ "retry-after": "not-a-date" }), now)).toBeNull();
+    expect(parseRetryAfter(new Headers(), now)).toBeNull();
   });
 });
 
