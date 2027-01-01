@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { LevelBar } from "../components/leaderboard/RankParts";
 import { LEAGUE_LABELS, LEAGUES, TIER_NAMES, type RankedEntry } from "../lib/leaderboard";
 import LeaderboardPage from "./Leaderboard";
 
@@ -31,6 +32,15 @@ const entry = (over: Partial<RankedEntry>) => ({
   ...over,
 });
 
+it("announces rounded level progress with its name and range", () => {
+  render(<LevelBar entry={entry({}) as RankedEntry} />);
+  const bar = screen.getByRole("progressbar", { name: "Level 12 progress" });
+  expect(bar.getAttribute("aria-valuemin")).toBe("0");
+  expect(bar.getAttribute("aria-valuemax")).toBe("100");
+  // Level 12 spans 1210 to 1440 contributions. 1300 is 39.13% through it.
+  expect(bar.getAttribute("aria-valuenow")).toBe("39");
+});
+
 describe("LeaderboardPage", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
@@ -50,13 +60,13 @@ describe("LeaderboardPage", () => {
     );
 
     const row = await screen.findByRole("link", {
-      name: "Rank 3: Dan Abramov (@gaearon), Nova league, Pulse 69.7, Veteran, level 12, 4-day streak, badges: On fire: 3 days. Opens GitHub profile.",
+      name: "Rank 3: Dan Abramov (@gaearon), Nova league, Pulse 69.7, Veteran, level 12, 4-day streak, new to the daily snapshots, badges: On fire: 3 days. Opens GitHub profile.",
     });
     expect(row).toHaveAttribute("href", "https://github.com/gaearon");
     for (const icon of row.querySelectorAll("svg")) expect(icon).toHaveAttribute("aria-hidden", "true");
     // An account without a name, streak or badges, and the reader's own row.
     expect(
-      screen.getByRole("link", { name: "Rank 4 (you): Octocat (@Octocat), Comet league, Pulse 50.0, Veteran, level 12. Opens GitHub profile." }),
+      screen.getByRole("link", { name: "Rank 4 (you): Octocat (@Octocat), Comet league, Pulse 50.0, Veteran, level 12, new to the daily snapshots. Opens GitHub profile." }),
     ).toBeInTheDocument();
   });
 
