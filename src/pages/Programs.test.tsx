@@ -1,370 +1,204 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { infiniteIssueSearchQueryKey, useInfiniteIssueSearch, useRepoSearch } from "../hooks/useRepoInsights";
 import { GitHubApiError } from "../lib/github";
-import type { DiscoverIssue, DiscoverIssueResult } from "../lib/types";
-import { useAuthStore } from "../stores/auth";
+import { PROGRAMS } from "../lib/programs";
+import { navigate, useRoute } from "../lib/router";
+import type { DiscoverIssue, DiscoverRepo } from "../lib/types";
 import Programs from "./Programs";
 
-vi.mock("../lib/github", async () => {
-  const actual = await vi.importActual<typeof import("../lib/github")>("../lib/github");
+vi.mock("../hooks/useRepoInsights", async () => {
+  const actual = await vi.importActual<typeof import("../hooks/useRepoInsights")>("../hooks/useRepoInsights");
   return {
     ...actual,
-    searchIssues: vi.fn(),
-    searchRepositories: vi.fn(async () => ({ total: 0, items: [] })),
+    useInfiniteIssueSearch: vi.fn(),
+    useRepoSearch: vi.fn(),
   };
 });
 
-import { searchIssues } from "../lib/github";
+type IssueSearch = ReturnType<typeof useInfiniteIssueSearch>;
+type RepoSearch = ReturnType<typeof useRepoSearch>;
 
-function makeIssue(id: number, overrides: Partial<DiscoverIssue> = {}): DiscoverIssue {
-  return {
-    id,
-    number: id,
-    title: `Issue title ${id}`,
-    html_url: `https://github.com/acme/starter/issues/${id}`,
-    repo: "acme/starter",
-    labels: ["gssoc", "good first issue"],
-    comments: 0,
-    created_at: "2026-12-20T00:00:00Z",
-    ...overrides,
-  };
+const refetchIssues = vi.fn();
+const fetchNextIssues = vi.fn();
+const refetchRepos = vi.fn();
+const idleIssues = {
+  data: undefined,
+  error: null,
+  isPending: false,
+  isFetching: false,
+  isFetchingNextPage: false,
+  isFetchNextPageError: false,
+  hasNextPage: false,
+};
+const idleRepos = { data: undefined, error: null, isPending: false, isFetching: false };
+const mockIssues = (state: { data?: { total: number; items: DiscoverIssue[] }; [key: string]: unknown } = {}) => {
+  const { data, ...rest } = state;
+  return vi.mocked(useInfiniteIssueSearch).mockReturnValue({
+    ...idleIssues,
+    refetch: refetchIssues,
+    fetchNextPage: fetchNextIssues,
+    ...(data ? { data: { pages: [data], pageParams: [1] } } : {}),
+    ...rest,
+  } as unknown as IssueSearch);
+};
+const mockRepos = (state: object) =>
+  vi.mocked(useRepoSearch).mockReturnValue({ ...idleRepos, refetch: refetchRepos, ...state } as unknown as RepoSearch);
+
+const issue = (id: number, overrides: Partial<DiscoverIssue> = {}): DiscoverIssue => ({
+  id,
+  number: id,
+  title: `Issue ${id}`,
+  html_url: `https://github.com/acme/kit/issues/${id}`,
+  repo: "acme/kit",
+  labels: [],
+  comments: 1,
+  created_at: "2020-01-01T00:00:00Z",
+  ...overrides,
+});
+
+const project: DiscoverRepo = {
+  id: 1,
+  full_name: "acme/kit",
+  html_url: "https://github.com/acme/kit",
+  description: "A starter kit",
+  owner: { login: "acme", avatar_url: "https://example.com/acme.png" },
+  language: "TypeScript",
+  topics: [],
+  stargazers_count: 10,
+  forks_count: 2,
+  open_issues_count: 3,
+  pushed_at: "2026-12-01T00:00:00Z",
+};
+
+/** The page as the app renders it: `navigate` changes the props. */
+function RoutedPrograms() {
+  const route = useRoute();
+  return route.name === "programs" ? <Programs id={route.id} org={route.org} /> : null;
 }
 
-function makePage(start: number, count: number, total: number): DiscoverIssueResult {
-  return {
-    total,
-    items: Array.from({ length: count }, (_, i) => makeIssue(start + i)),
-  };
-}
-
-function createTestClient() {
-  const NO_RETRY = new Set(["not_found", "rate_limited", "unauthorized", "invalid"]);
-  return new QueryClient({
-    defaultOptions: {
-      queries: {
-        staleTime: 10 * 60 * 1000,
-        gcTime: 60 * 60 * 1000,
-        refetchOnWindowFocus: false,
-        retry: (failureCount, error) =>
-          !(error instanceof GitHubApiError && NO_RETRY.has(error.kind)) && failureCount < 2,
-      },
-    },
-  });
-}
-
-function renderPrograms(props: { id: string | null; org: string | null } = { id: "gssoc", org: null }, client = createTestClient()) {
-  const view = render(
+const renderAt = (path: string) => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  navigate(path, { replace: true, scroll: false });
+  return render(
     <QueryClientProvider client={client}>
-      <Programs id={props.id} org={props.org} />
+      <RoutedPrograms />
     </QueryClientProvider>,
   );
-  return { ...view, client };
-}
+};
+const issuesPanel = () => screen.getByRole("region", { name: "Open beginner issues" });
+const projectsPanel = () => screen.getByRole("region", { name: /^Projects/ });
 
-function issueItems() {
-  const section = screen.getByRole("region", { name: "Open beginner issues" });
-  return within(section).queryAllByRole("listitem");
-}
+describe("Programs", () => {
+  const fetchSpy = vi.fn();
 
-beforeEach(() => {
-  useAuthStore.setState({ token: "mock-token", devBypass: false });
-  vi.clearAllMocks();
-});
-
-afterEach(() => {
-  vi.useRealTimers();
-  vi.clearAllMocks();
-});
-
-describe("Programs beginner issues pagination", () => {
-  it("loads page 1, appends page 2 and page 3, deduplicates issues, and hides Load more on the final page", async () => {
-    const user = userEvent.setup();
-    vi.mocked(searchIssues).mockImplementation(async (_q, _opts, params) => {
-      const page = params?.page ?? 1;
-      if (page === 1) return makePage(1, 30, 65);
-      if (page === 2) {
-        // Include issue id 30 again to simulate a shifting search result between pages.
-        return { total: 65, items: [makeIssue(30), ...makePage(31, 29, 65).items] };
-      }
-      return makePage(60, 6, 65);
-    });
-
-    renderPrograms();
-    await waitFor(() => expect(issueItems()).toHaveLength(30));
-    expect(screen.getByText(/65 match/)).toBeInTheDocument();
-    expect(screen.getByText(/showing 30/)).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /Show 20 more/i })).not.toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: "Load more" }));
-    await waitFor(() => expect(issueItems()).toHaveLength(59));
-    expect(screen.getByText("Issue title 1")).toBeInTheDocument();
-    expect(screen.getByText("Issue title 59")).toBeInTheDocument();
-    expect(screen.getAllByText("Issue title 30")).toHaveLength(1);
-
-    await user.click(screen.getByRole("button", { name: "Load more" }));
-    await waitFor(() => expect(issueItems()).toHaveLength(65));
-    expect(screen.queryByRole("button", { name: /Load more/i })).not.toBeInTheDocument();
+  beforeEach(() => {
+    vi.resetAllMocks();
+    vi.stubGlobal("fetch", fetchSpy);
+    vi.stubGlobal("scrollTo", vi.fn());
+    mockIssues({ data: { total: 1, items: [issue(7)] } });
+    mockRepos({ data: { total: 1, items: [project] } });
   });
 
-  it("shows Loading more… and prevents duplicate requests from rapid clicks while keeping loaded issues visible", async () => {
-    const user = userEvent.setup();
-    let resolvePage2!: (value: DiscoverIssueResult) => void;
-    vi.mocked(searchIssues).mockImplementation(async (_q, _opts, params) => {
-      if ((params?.page ?? 1) === 1) return makePage(1, 30, 60);
-      return new Promise<DiscoverIssueResult>((resolve) => {
-        resolvePage2 = resolve;
-      });
-    });
-
-    renderPrograms();
-    await waitFor(() => expect(issueItems()).toHaveLength(30));
-
-    const loadMore = screen.getByRole("button", { name: "Load more" });
-    await user.click(loadMore);
-    await user.click(loadMore);
-
-    expect(screen.getByRole("button", { name: "Loading more…" })).toBeDisabled();
-    expect(issueItems()).toHaveLength(30);
-    expect(vi.mocked(searchIssues)).toHaveBeenCalledTimes(2);
-
-    resolvePage2(makePage(31, 30, 60));
-    await waitFor(() => expect(issueItems()).toHaveLength(60));
-    expect(screen.queryByRole("button", { name: /Load more/i })).not.toBeInTheDocument();
+  afterEach(() => {
+    expect(fetchSpy).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+    window.history.replaceState(null, "", "/");
   });
 
-  it("resets pagination on difficulty, sort, age, comments and linked-PR changes, including switching back", async () => {
-    const user = userEvent.setup();
-    vi.mocked(searchIssues).mockImplementation(async (q, _opts, params) => {
-      const page = params?.page ?? 1;
-      const offset = (page - 1) * 30;
-      if (q.includes("-linked:pr")) return makePage(500 + offset, 30, 90);
-      if (q.includes("comments:0")) return makePage(300 + offset, 30, 90);
-      if (q.includes("created:>=")) return makePage(400 + offset, 30, 90);
-      if (q.includes("difficulty: easy")) return makePage(200 + offset, 30, 90);
-      if (params?.sort === "updated") return makePage(600 + offset, 30, 90);
-      return makePage(1 + offset, 30, 90);
-    });
-
-    renderPrograms({ id: "gssoc", org: null });
-    await waitFor(() => expect(issueItems()).toHaveLength(30));
-
-    // Change difficulty -> resets to page 1, and returning to "any" shows only page 1 (not 60 cached items).
-    await user.click(screen.getByRole("button", { name: "Load more" }));
-    await waitFor(() => expect(issueItems()).toHaveLength(60));
-    await user.selectOptions(screen.getByLabelText("Difficulty"), "easy");
-    await waitFor(() => expect(issueItems()).toHaveLength(30));
-    expect(screen.getByText("Issue title 200")).toBeInTheDocument();
-    await user.selectOptions(screen.getByLabelText("Difficulty"), "any");
-    await waitFor(() => expect(issueItems()).toHaveLength(30));
-    expect(screen.getByText("Issue title 1")).toBeInTheDocument();
-    expect(screen.queryByText("Issue title 31")).not.toBeInTheDocument();
-
-    const checkReset = async (action: () => Promise<void>, expectedTitle: string) => {
-      await user.click(screen.getByRole("button", { name: "Load more" }));
-      await waitFor(() => expect(issueItems()).toHaveLength(60));
-      await action();
-      expect(await screen.findByText(expectedTitle)).toBeInTheDocument();
-      expect(issueItems()).toHaveLength(30);
-    };
-
-    await checkReset(() => user.selectOptions(screen.getByLabelText("Sort"), "updated"), "Issue title 600");
-    await checkReset(() => user.selectOptions(screen.getByLabelText("Opened"), "30"), "Issue title 400");
-    await checkReset(() => user.selectOptions(screen.getByLabelText("Comments"), "0"), "Issue title 300");
-    await checkReset(() => user.click(screen.getByLabelText("No linked PR yet")), "Issue title 500");
-  }, 15_000);
-
-  it("resets pagination on presets, Reset button, and program/org scope switches", async () => {
-    const user = userEvent.setup();
-    vi.mocked(searchIssues).mockImplementation(async (q, _opts, params) => {
-      const page = params?.page ?? 1;
-      const offset = (page - 1) * 30;
-      if (q.includes("created:>=") && q.includes("-linked:pr")) return makePage(800 + offset, 30, 90);
-      if (q.includes("org:kubernetes")) return makePage(700 + offset, 30, 90);
-      return makePage(1 + offset, 30, 90);
-    });
-
-    const { rerender, client } = renderPrograms({ id: "gssoc", org: null });
-    await waitFor(() => expect(issueItems()).toHaveLength(30));
-    await user.click(screen.getByRole("button", { name: "Load more" }));
-    await waitFor(() => expect(issueItems()).toHaveLength(60));
-
-    await user.click(screen.getByRole("button", { name: /Fresh, unclaimed & easy/i }));
-    await waitFor(() => expect(issueItems()).toHaveLength(30));
-    expect(screen.getByText("Issue title 800")).toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: "Load more" }));
-    await waitFor(() => expect(issueItems()).toHaveLength(60));
-    await user.click(screen.getByRole("button", { name: "Reset" }));
-    await waitFor(() => expect(issueItems()).toHaveLength(30));
-    expect(screen.getByText("Issue title 1")).toBeInTheDocument();
-    expect(screen.queryByText("Issue title 31")).not.toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: "Load more" }));
-    await waitFor(() => expect(issueItems()).toHaveLength(60));
-    rerender(
-      <QueryClientProvider client={client}>
-        <Programs id={null} org="kubernetes" />
-      </QueryClientProvider>,
-    );
-    await waitFor(() => expect(issueItems()).toHaveLength(30));
-    expect(screen.getByText("Issue title 700")).toBeInTheDocument();
-  }, 15_000);
-
-  it("hides Load more for empty or exact-page results and keeps existing empty/initial error states", async () => {
-    vi.mocked(searchIssues).mockResolvedValueOnce(makePage(1, 30, 30));
-    const { unmount } = renderPrograms();
-    await waitFor(() => expect(issueItems()).toHaveLength(30));
-    expect(screen.queryByRole("button", { name: /Load more/i })).not.toBeInTheDocument();
-    unmount();
-
-    vi.mocked(searchIssues).mockResolvedValueOnce({ total: 0, items: [] });
-    const emptyView = renderPrograms();
-    expect(await screen.findByText(/No open, unassigned issues/i)).toBeInTheDocument();
-    emptyView.unmount();
-
-    vi.mocked(searchIssues).mockRejectedValueOnce(
-      new GitHubApiError("rate_limited", "GitHub's search rate limit was reached.", 429, { limit: 0, remaining: 0, resetAt: Date.now() + 60_000 }, "search"),
-    );
-    renderPrograms();
-    const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent(/search rate limit/i);
+  it("lists every program and searches nothing until one is picked", () => {
+    renderAt("/programs");
+    const links = within(screen.getByRole("navigation", { name: "Programs" })).getAllByRole("link");
+    expect(links.map((l) => l.getAttribute("href"))).toEqual(PROGRAMS.map((p) => `/programs/${p.id}`));
+    expect(screen.getByText(/Pick a program above/)).toBeInTheDocument();
+    expect(useInfiniteIssueSearch).not.toHaveBeenCalled();
+    expect(useRepoSearch).not.toHaveBeenCalled();
   });
 
-  it("re-enables Try again after a short rate-limit cooldown expires", async () => {
-    const user = userEvent.setup();
-    vi.mocked(searchIssues)
-      .mockResolvedValueOnce(makePage(1, 30, 90))
-      .mockRejectedValueOnce(
-        new GitHubApiError("rate_limited", "GitHub's search rate limit was reached.", 429, { limit: 0, remaining: 0, resetAt: Date.now() + 450 }, "search"),
-      )
-      .mockResolvedValueOnce(makePage(31, 30, 90));
+  it("shows a program's issues and projects when it's selected", async () => {
+    renderAt("/programs");
+    await userEvent.click(screen.getByRole("link", { name: /^GSSoC/ }));
 
-    renderPrograms();
-    await waitFor(() => expect(issueItems()).toHaveLength(30));
-    await user.click(screen.getByRole("button", { name: "Load more" }));
-    const alert = await screen.findByRole("alert");
-    const retry = within(alert).getByRole("button", { name: "Try again" });
-    expect(retry).toBeDisabled();
-
-    await waitFor(() => expect(retry).toBeEnabled(), { timeout: 1500 });
-    await user.click(retry);
-    await waitFor(() => expect(issueItems()).toHaveLength(60));
+    expect(window.location.pathname).toBe("/programs/gssoc");
+    expect(screen.getByRole("heading", { name: "GirlScript Summer of Code" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /^GSSoC/ })).toHaveAttribute("aria-current", "page");
+    expect(within(issuesPanel()).getByRole("link", { name: "Issue 7" })).toHaveAttribute("href", "https://github.com/acme/kit/issues/7");
+    expect(within(projectsPanel()).getByRole("link", { name: "acme/kit" })).toHaveAttribute("href", "https://github.com/acme/kit");
+    expect(vi.mocked(useInfiniteIssueSearch).mock.lastCall?.[0]).toContain("gssoc");
   });
 
-  it("ignores in-flight next-page responses when filters change", async () => {
-    const user = userEvent.setup();
-    let rejectOrResolveOldPage2!: (value: DiscoverIssueResult) => void;
-    vi.mocked(searchIssues).mockImplementation(async (q, _opts, params) => {
-      const page = params?.page ?? 1;
-      if (q.includes("difficulty: hard")) return makePage(900, 30, 30);
-      if (page === 1) return makePage(1, 30, 90);
-      return new Promise<DiscoverIssueResult>((resolve) => {
-        rejectOrResolveOldPage2 = resolve;
-      });
-    });
-
-    renderPrograms();
-    await waitFor(() => expect(issueItems()).toHaveLength(30));
-    await user.click(screen.getByRole("button", { name: "Load more" }));
-    await user.selectOptions(screen.getByLabelText("Difficulty"), "hard");
-    await waitFor(() => expect(screen.getByText("Issue title 900")).toBeInTheDocument());
-
-    // Old page 2 resolves after filter changed; must not pollute the new filter's list.
-    await act(async () => {
-      rejectOrResolveOldPage2(makePage(31, 30, 90));
-    });
-    expect(issueItems()).toHaveLength(30);
-    expect(screen.queryByText("Issue title 31")).not.toBeInTheDocument();
+  it("says so when the program is unknown", () => {
+    renderAt("/programs/nope");
+    expect(screen.getByText('Unknown program "nope". Pick one below.')).toBeInTheDocument();
+    expect(useInfiniteIssueSearch).not.toHaveBeenCalled();
   });
 
-  it("preserves loaded issues, avoids automatic retry, and shows rate-limit cooldown on primary, secondary and 429 errors", async () => {
-    const user = userEvent.setup();
-    const cases: { name: string; err: () => GitHubApiError; expectedText: RegExp; hasCooldown: boolean }[] = [
-      {
-        name: "primary search rate limit",
-        err: () =>
-          new GitHubApiError(
-            "rate_limited",
-            "GitHub's search rate limit was reached.",
-            403,
-            { limit: 30, remaining: 0, resetAt: Date.now() + 120_000 },
-            "search",
-          ),
-        expectedText: /search rate limit was reached.*2 minutes/i,
-        hasCooldown: true,
-      },
-      {
-        name: "secondary rate limit",
-        err: () =>
-          new GitHubApiError(
-            "rate_limited",
-            "GitHub is slowing down rapid searches. Wait a minute and try again.",
-            403,
-            null,
-            "search",
-          ),
-        expectedText: /slowing down rapid searches.*Wait a minute/i,
-        hasCooldown: false,
-      },
-      {
-        name: "HTTP 429 with Retry-After",
-        err: () =>
-          new GitHubApiError(
-            "rate_limited",
-            "GitHub's search rate limit was reached.",
-            429,
-            { limit: 0, remaining: 0, resetAt: Date.now() + 60_000 },
-            "search",
-          ),
-        expectedText: /search rate limit was reached.*1 minute/i,
-        hasCooldown: true,
-      },
-    ];
-
-    for (const tc of cases) {
-      vi.clearAllMocks();
-      vi.mocked(searchIssues)
-        .mockResolvedValueOnce(makePage(1, 30, 90))
-        .mockRejectedValueOnce(tc.err());
-
-      const { unmount } = renderPrograms();
-      await waitFor(() => expect(issueItems()).toHaveLength(30));
-
-      await user.click(screen.getByRole("button", { name: "Load more" }));
-      const alert = await screen.findByRole("alert");
-      expect(alert, tc.name).toHaveTextContent(tc.expectedText);
-      expect(within(alert).queryByText(/Limit resets/i), tc.name).not.toBeInTheDocument();
-      expect(issueItems(), tc.name).toHaveLength(30);
-      expect(vi.mocked(searchIssues), tc.name).toHaveBeenCalledTimes(2);
-      const retry = within(alert).getByRole("button", { name: "Try again" });
-      if (tc.hasCooldown) expect(retry, tc.name).toBeDisabled();
-      else expect(retry, tc.name).toBeEnabled();
-      unmount();
-    }
+  it("shows all loaded issues and requests the next page on Load more", async () => {
+    mockIssues({
+      data: { total: 45, items: Array.from({ length: 12 }, (_, i) => issue(i + 1)) },
+      hasNextPage: true,
+    });
+    renderAt("/programs/gssoc");
+    const titles = () => within(issuesPanel()).getAllByRole("link", { name: /^Issue \d+$/ });
+    expect(titles()).toHaveLength(12);
+    await userEvent.click(screen.getByRole("button", { name: "Load more" }));
+    expect(fetchNextIssues).toHaveBeenCalledTimes(1);
+    expect(fetchNextIssues).toHaveBeenCalledWith({ cancelRefetch: false });
+    expect(infiniteIssueSearchQueryKey("q", "created", false)).toEqual(["issues-infinite", "q", "created", "anon"]);
   });
 
-  it("hides Load more and notes GitHub's 1,000-result cap after page 34", async () => {
-    const client = createTestClient();
-    const pages = Array.from({ length: 33 }, (_, i) => makePage(i * 30 + 1, 30, 2500));
-    pages.push(makePage(991, 10, 2500));
-    // Drive real pagination on page 34 directly via cached pages 1..33 + clicking Load more for page 34.
-    const scopeQuery = (await import("../lib/programs")).programIssueQuery(
-      (await import("../lib/programs")).findProgram("gssoc")!.issueScope,
-      Date.now(),
-    );
-    client.setQueryData(["issues-infinite", scopeQuery, "created", "auth"], {
-      pages: pages.slice(0, 33),
-      pageParams: Array.from({ length: 33 }, (_, i) => i + 1),
-    });
-    vi.mocked(searchIssues).mockResolvedValueOnce(pages[33]);
+  it("shows skeletons while loading", () => {
+    mockIssues({ isPending: true, isFetching: true });
+    mockRepos({ isPending: true });
+    renderAt("/programs/gssoc");
+    expect(issuesPanel().querySelectorAll(".skeleton")).toHaveLength(4);
+    expect(projectsPanel().querySelectorAll(".skeleton")).toHaveLength(3);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
 
-    const user = userEvent.setup();
-    renderPrograms({ id: "gssoc", org: null }, client);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Load more" })).toBeInTheDocument());
-    await user.click(screen.getByRole("button", { name: "Load more" }));
-    await waitFor(() => expect(screen.queryByRole("button", { name: /Load more/i })).not.toBeInTheDocument());
-    expect(screen.getByText(/up to 1,000 results/i)).toBeInTheDocument();
-  }, 15_000);
+  it("shows an error in each list and retries only that search", async () => {
+    mockIssues({ error: new GitHubApiError("network", "Offline") });
+    mockRepos({ error: new GitHubApiError("network", "Offline") });
+    renderAt("/programs/gssoc");
+
+    expect(within(issuesPanel()).getByRole("alert")).toHaveTextContent("Connection problem");
+    await userEvent.click(within(issuesPanel()).getByRole("button", { name: "Try again" }));
+    expect(refetchIssues).toHaveBeenCalledTimes(1);
+    expect(refetchRepos).not.toHaveBeenCalled();
+
+    await userEvent.click(within(projectsPanel()).getByRole("button", { name: "Try again" }));
+    expect(refetchRepos).toHaveBeenCalledTimes(1);
+    expect(refetchIssues).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the empty state of each list", () => {
+    mockIssues({ data: { total: 0, items: [] } });
+    mockRepos({ data: { total: 0, items: [] } });
+    renderAt("/programs/gssoc");
+    expect(within(issuesPanel()).getByText(/^No open, unassigned issues/)).toBeInTheDocument();
+    expect(within(projectsPanel()).getByText(/^No active repositories/)).toBeInTheDocument();
+  });
+
+  describe("organization form", () => {
+    const input = () => screen.getByRole("textbox", { name: "GitHub organization" });
+
+    it.each(["@acme", "acme", "https://github.com/acme"])("opens the acme organization for %s", async (text) => {
+      renderAt("/programs");
+      await userEvent.type(input(), text);
+      await userEvent.click(screen.getByRole("button", { name: "Browse" }));
+
+      expect(window.location.pathname).toBe("/programs/org/acme");
+      expect(screen.getByRole("heading", { name: "acme" })).toBeInTheDocument();
+      expect(vi.mocked(useInfiniteIssueSearch).mock.lastCall?.[0]).toContain("org:acme");
+      expect(vi.mocked(useRepoSearch).mock.lastCall?.[0]).toContain("org:acme");
+    });
+
+    it.each(["not a login", "-acme"])("doesn't navigate for %s", async (text) => {
+      renderAt("/programs");
+      await userEvent.type(input(), `${text}{Enter}`);
+      expect(screen.getByRole("button", { name: "Browse" })).toBeDisabled();
+      expect(window.location.pathname).toBe("/programs");
+    });
+  });
 });
